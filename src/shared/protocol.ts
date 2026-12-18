@@ -1,10 +1,18 @@
-// The panel/editor <-> worker contract. Both sides import these types; nothing here runs.
+// The panel/editor <-> worker contract. Both sides import these types.
+
+/** What is checked out: no branch when HEAD is detached, no hash before the first commit. */
+export interface Head {
+  branch: string | null
+  hash: string | null
+}
 
 export interface RepoInfo {
   root: string
   name: string
+  /** Path from the workspace folder (`mobile/ios`); '' when the repository is the workspace folder or contains it. */
+  rel: string
   workspaceId: string | null
-  head: { branch: string | null; hash: string | null }
+  head: Head
   /** A sequencer operation left in progress (by a terminal, say); rewrites are refused while set. */
   operation: 'rebase' | 'merge' | 'cherry-pick' | 'revert' | null
 }
@@ -17,7 +25,16 @@ export interface WorkspaceChoice {
   branch: string
 }
 
-export type RepoResult = { ok: true; repo: RepoInfo } | { ok: false; reason: string; choices?: WorkspaceChoice[] }
+/** A repository inside the workspace that is left alone, with the reason to show. */
+export interface SkippedRepo {
+  rel: string
+  reason: string
+}
+
+/** Every repository of a workspace: the one it is in, then those in its folders, sorted by `rel`. */
+export type ReposResult =
+  | { ok: true; workspace: { id: string; name: string; path: string }; repos: RepoInfo[]; truncated: boolean; skipped: SkippedRepo[]; notes?: string[] }
+  | { ok: false; reason: string; choices?: WorkspaceChoice[] }
 
 export interface BranchRef {
   /** Short name: `main`, `origin/main`, `v1.0`. */
@@ -39,12 +56,14 @@ export interface BranchStatus {
 }
 
 export interface RefsResult {
-  head: { branch: string | null; hash: string | null }
+  head: Head
   status: BranchStatus
   operation: RepoInfo['operation']
   locals: BranchRef[]
   remotes: BranchRef[]
   tags: BranchRef[]
+  /** Remote branches and tags left out because there are too many. */
+  moreRefs?: number
   users: string[]
   me: string | null
 }
@@ -60,6 +79,8 @@ export interface CommitRow {
   subject: string
   /** Full ref names decorating this commit; `HEAD` when HEAD is detached here. */
   refs: string[]
+  /** Added in front of a text search because its hash is the text: it does not count for `skip`. */
+  extra?: boolean
 }
 
 export interface LogFilter {
@@ -73,6 +94,8 @@ export interface LogFilter {
   since?: number
   until?: number
   paths?: string[]
+  /** The history of one file, followed across renames (an exact path from the repository root, not a pattern). */
+  follow?: string
 }
 
 export interface LogPage {
@@ -84,7 +107,7 @@ export interface FileChange {
   status: string
   path: string
   oldPath?: string
-  /** For a multi-commit selection: the file is diffed from ase (a commit, or the empty tree) to 	ip. */
+  /** For a multi-commit selection: the file is diffed from `base` (a commit, or the empty tree) to `tip`. */
   base?: string
   tip?: string
 }
@@ -100,6 +123,8 @@ export interface CommitDetails {
   commitTime: number
   message: string
   files: FileChange[]
+  /** Changed files left out of `files` because there are too many. */
+  moreFiles?: number
   branches: string[]
 }
 
@@ -159,9 +184,27 @@ export type ActionRequest =
   | { kind: 'fetch' }
   | { kind: 'push'; branch: string; hash: string; remote: string; remoteBranch: string; setUpstream: boolean; force?: boolean; expect?: string }
   | { kind: 'renameBranch'; name: string; newName: string }
-  | { kind: 'deleteBranch'; name: string; force?: boolean }
+  /** `force` (after needsForce) deletes the branch only while it is still at `hash`. */
+  | { kind: 'deleteBranch'; name: string; force?: boolean; hash?: string }
   | { kind: 'merge'; ref: string }
   | { kind: 'rebaseOnto'; ref: string }
+  /** Fetches the upstream of the current branch, then merges it or rebases onto it. A conflict aborts. */
+  | { kind: 'pull'; mode: 'merge' | 'rebase' }
+  /**
+   * Commits exactly `paths` (as listed by changes.list) as they are on disk; whatever else is staged stays staged.
+   * No paths: amend only the message.
+   */
+  | { kind: 'commit'; paths: string[]; message: string; amend?: boolean; noVerify?: boolean }
+  /** Back to HEAD. Added files stay on disk, unversioned. A copy is kept: see ActionResult.backup. */
+  | { kind: 'rollback'; paths: string[] }
+  /** Deletes unversioned files, keeping a copy. */
+  | { kind: 'deleteUntracked'; paths: string[] }
+  /** Puts back what a rollback or a deletion removed; refused when those files changed since. */
+  | { kind: 'restoreBackup'; id: string }
+  | { kind: 'stash'; message: string; includeUntracked: boolean; paths?: string[] }
+  /** `drop` removes the stash once applied without conflicts (pop). */
+  | { kind: 'stashApply'; hash: string; drop: boolean }
+  | { kind: 'stashDrop'; hash: string }
 
 export interface RangeCommit {
   hash: string
@@ -180,6 +223,61 @@ export interface ActionResult {
   previousHead?: string
   /** The branch is not fully merged: deleting it needs force. */
   needsForce?: boolean
+  /** The action worked, but the user should know this too (an autostash that conflicted, say). */
+  warning?: string
+  /** commit: the new commit. */
+  commit?: string
+  /** rollback, deleteUntracked: pass it to restoreBackup to undo. Also set when they failed half way. */
+  backup?: string
+  /** HEAD after the action, to pass as `expect` of an Undo. */
+  head?: Head
+}
+
+/** An action runs in the background; the page polls it with job.wait until `state` is not 'running'. */
+export interface JobStatus {
+  id: string
+  state: 'running' | 'done' | 'cancelled' | 'failed'
+  result: ActionResult | null
+  error: string | null
+}
+
+/** One file that differs from HEAD. */
+export interface ChangedFile {
+  path: string
+  /** For a rename: the path in HEAD. */
+  oldPath?: string
+  /** `?` unversioned, `U` unmerged (a conflict). */
+  status: 'M' | 'A' | 'D' | 'R' | 'T' | 'U' | '?'
+  /** Removed from git but still on disk (`git rm --cached`). */
+  keptOnDisk?: boolean
+}
+
+export interface ChangesResult {
+  head: Head
+  operation: RepoInfo['operation']
+  /** Sorted by path, at most MAX_CHANGES. */
+  files: ChangedFile[]
+  truncated: boolean
+  /** Changes whenever anything above, or the content of a listed file, may have changed. */
+  stamp: string
+}
+
+/** What the commit panel needs to amend, or to finish a merge. */
+export interface CommitInfo {
+  head: Head
+  /** The full message of HEAD ('' without commits). */
+  lastMessage: string
+  /** Remote branches that already contain HEAD: amending it then needs a force push. */
+  pushed: string[]
+  /** The message git prepared for the merge, cherry-pick or revert in progress. */
+  preparedMessage: string | null
+}
+
+export interface StashEntry {
+  hash: string
+  /** `On main: my message`. */
+  message: string
+  time: number
 }
 
 /** What a push of the current branch would do. */
@@ -214,23 +312,50 @@ export interface DiffTabRequest {
   files: FileChange[]
   index: number
   workspaceId?: string
+  /** The uncommitted changes of `files` (HEAD against the disk); `hash` is then HEAD, or 40 zeros without commits. */
+  working?: boolean
 }
+
+/** The text of the small file a Git Log tab opens. */
+export interface LogTabDocument {
+  workspaceId: string
+  path: string
+  /** Show the history of this file instead of the whole log. */
+  history?: { root: string; path: string }
+}
+
+/** Files listed per repository by changes.list. */
+export const MAX_CHANGES = 5000
 
 declare module 'orca' {
   interface PluginRequests {
-    'repo.resolve': { input: { root?: string; workspaceId?: string }; output: RepoResult }
+    /** Without input: the focused workspace. `prefer` settles which of several same-named ones; `workspace` names one exactly. */
+    'repos.resolve': { input: { prefer?: string; workspace?: { id: string; path: string } }; output: ReposResult }
     'repo.refs': { input: { root: string }; output: RefsResult }
     'repo.watch': { input: { root: string }; output: { ok: boolean } }
     'log.page': { input: { root: string; filter: LogFilter; skip: number; limit?: number }; output: LogPage }
     'commit.details': { input: { root: string; hash: string }; output: CommitDetails }
-    'file.diff': { input: { root: string; hash: string; path: string; oldPath?: string; base?: string; tip?: string; wholeFile?: boolean }; output: FileDiff }
+    'file.diff': { input: { root: string; hash: string; path: string; oldPath?: string; base?: string; tip?: string; wholeFile?: boolean; working?: boolean }; output: FileDiff }
     'patch.create': { input: { root: string; hashes: string[]; path?: string; overwrite?: boolean }; output: PatchResult }
     'action.check': { input: { root: string; kind: RewriteKind; hashes: string[] }; output: CheckResult }
     'push.check': { input: { root: string; remote?: string; remoteBranch?: string }; output: PushPlan }
     'repo.dirty': { input: { root: string }; output: { files: string[] } }
-    'selection.files': { input: { root: string; hashes: string[] }; output: { files: FileChange[] } }
-    'action.run': { input: { root: string; action: ActionRequest }; output: ActionResult }
-    'tab.open': { input: { workspaceId?: string }; output: { ok: boolean; reason?: string } }
+    'selection.files': { input: { root: string; hashes: string[] }; output: { files: FileChange[]; moreFiles?: number } }
+    /**
+     * `expect` is the HEAD the user saw when choosing the action. Actions that commit to, move or rewrite the
+     * current branch need it, and are refused when something else was checked out or committed meanwhile.
+     */
+    'action.start': { input: { root: string; action: ActionRequest; expect?: Head }; output: { jobId: string } }
+    'job.wait': { input: { jobId: string; waitMs?: number }; output: JobStatus }
+    'job.cancel': { input: { jobId: string }; output: { ok: boolean } }
+    'changes.list': { input: { root: string }; output: ChangesResult }
+    'commit.info': { input: { root: string }; output: CommitInfo }
+    'stash.list': { input: { root: string }; output: { stashes: StashEntry[] } }
+    /** Files of a stash, each with `base` and `tip` for file.diff (hash = the stash). */
+    'stash.files': { input: { root: string; hash: string }; output: { files: FileChange[]; moreFiles?: number } }
+    'tab.open': { input: { workspaceId?: string; history?: { root: string; path: string } }; output: { ok: boolean; reason?: string } }
+    /** Opens a file of the project in Orca's editor. */
+    'file.open': { input: { root: string; path: string }; output: { ok: boolean; reason?: string } }
     'diff.openTab': { input: DiffTabRequest; output: { ok: boolean; reason?: string } }
   }
   interface PluginPanelEvents {

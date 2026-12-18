@@ -4,13 +4,17 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
-import { checkRewrite, runAction } from './actions.ts'
-import { createGit } from './git.ts'
-import { readDetails, readLogPage, readRefs, readSelectionFiles } from './log.ts'
+import type { ActionRequest } from '../shared/protocol.ts'
+import { checkRewrite, runAction as runExpecting } from './actions.ts'
+import { createGit, type Git } from './git.ts'
+import { readDetails, readHead, readLogPage, readRefs, readSelectionFiles } from './log.ts'
 import { checkPush } from './push.ts'
 import { readFileDiff } from './diff.ts'
 import { createPatch } from './patch.ts'
-import { diffAnchorName, pickWorkspace, validDiffRequest, writeDiffAnchor } from './difftab.ts'
+import { diffAnchorName, validDiffRequest, writeDiffAnchor } from './difftab.ts'
+
+/** As a page does: the action is for what is checked out right now. */
+const runAction = async (git: Git, root: string, action: ActionRequest) => runExpecting(git, root, action, await readHead(git))
 
 const dirs: string[] = []
 after(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })))
@@ -44,7 +48,7 @@ const files = (root: string) => sh(root, 'ls-tree', '--name-only', 'HEAD').split
 test('squash folds the selected commits into the oldest with the new message', async () => {
   const { root, hashes } = repo(4)
   const git = createGit(root)
-  const result = await runAction(git, { kind: 'squash', hashes: [hashes[3], hashes[1]], message: 'squashed\n\nall of it' })
+  const result = await runAction(git, root, { kind: 'squash', hashes: [hashes[3], hashes[1]], message: 'squashed\n\nall of it' })
   assert.equal(result.ok, true, result.message)
   assert.deepEqual(subjects(root), ['c3', 'squashed', 'c1'])
   assert.equal(sh(root, 'log', '-1', '--skip=1', '--format=%B'), 'squashed\n\nall of it')
@@ -54,7 +58,7 @@ test('squash folds the selected commits into the oldest with the new message', a
 
 test('drop removes commits and keeps the rest', async () => {
   const { root, hashes } = repo(4)
-  const result = await runAction(createGit(root), { kind: 'drop', hashes: [hashes[1], hashes[2]] })
+  const result = await runAction(createGit(root), root, { kind: 'drop', hashes: [hashes[1], hashes[2]] })
   assert.equal(result.ok, true, result.message)
   assert.deepEqual(subjects(root), ['c4', 'c1'])
   assert.deepEqual(files(root), ['f1.txt', 'f4.txt'])
@@ -62,7 +66,7 @@ test('drop removes commits and keeps the rest', async () => {
 
 test('fixup of one commit folds it into its parent and keeps the parent message', async () => {
   const { root, hashes } = repo(3)
-  const result = await runAction(createGit(root), { kind: 'fixup', hashes: [hashes[2]] })
+  const result = await runAction(createGit(root), root, { kind: 'fixup', hashes: [hashes[2]] })
   assert.equal(result.ok, true, result.message)
   assert.deepEqual(subjects(root), ['c2', 'c1'])
   assert.deepEqual(files(root), ['f1.txt', 'f2.txt', 'f3.txt'])
@@ -70,14 +74,14 @@ test('fixup of one commit folds it into its parent and keeps the parent message'
 
 test('reword changes one message, including the root commit', async () => {
   const { root, hashes } = repo(2)
-  const result = await runAction(createGit(root), { kind: 'reword', hash: hashes[0], message: 'first!' })
+  const result = await runAction(createGit(root), root, { kind: 'reword', hash: hashes[0], message: 'first!' })
   assert.equal(result.ok, true, result.message)
   assert.deepEqual(subjects(root), ['c2', 'first!'])
 })
 
 test('interactive rebase reorders, squashes with combined message and drops', async () => {
   const { root, hashes } = repo(4)
-  const result = await runAction(createGit(root), {
+  const result = await runAction(createGit(root), root, {
     kind: 'rebase',
     plan: [
       { hash: hashes[1], action: 'pick' },
@@ -99,7 +103,7 @@ test('a conflicting rebase is aborted and the branch is left untouched', async (
   sh(root, 'commit', '-qam', 'edit b')
   const head = sh(root, 'rev-parse', 'HEAD')
   const edits = sh(root, 'log', '--format=%H', '-n2').split('\n')
-  const result = await runAction(createGit(root), { kind: 'drop', hashes: [edits[1]] })
+  const result = await runAction(createGit(root), root, { kind: 'drop', hashes: [edits[1]] })
   assert.equal(result.ok, false)
   assert.match(result.message, /aborted/)
   assert.equal(sh(root, 'rev-parse', 'HEAD'), head)
@@ -110,7 +114,7 @@ test('a conflicting rebase is aborted and the branch is left untouched', async (
 test('uncommitted changes survive a rewrite (autostash)', async () => {
   const { root, hashes } = repo(3)
   writeFileSync(join(root, 'f1.txt'), 'dirty\n')
-  const result = await runAction(createGit(root), { kind: 'drop', hashes: [hashes[1]] })
+  const result = await runAction(createGit(root), root, { kind: 'drop', hashes: [hashes[1]] })
   assert.equal(result.ok, true, result.message)
   assert.equal(sh(root, 'status', '--porcelain'), 'M f1.txt')
 })
@@ -138,18 +142,18 @@ test('checkRewrite refuses merges and reports pushed commits', async () => {
 test('undo, reset, branch, tag, cherry-pick and revert', async () => {
   const { root, hashes } = repo(3)
   const git = createGit(root)
-  assert.equal((await runAction(git, { kind: 'undo', hash: hashes[2] })).ok, true)
+  assert.equal((await runAction(git, root, { kind: 'undo', hash: hashes[2] })).ok, true)
   assert.equal(sh(root, 'status', '--porcelain'), 'A  f3.txt')
-  assert.equal((await runAction(git, { kind: 'reset', hash: hashes[1], mode: 'hard' })).ok, true)
-  assert.equal((await runAction(git, { kind: 'tag', hash: hashes[0], name: 'v1' })).ok, true)
-  assert.equal((await runAction(git, { kind: 'branch', hash: hashes[0], name: 'feature/x', checkout: true })).ok, true)
+  assert.equal((await runAction(git, root, { kind: 'reset', hash: hashes[1], mode: 'hard' })).ok, true)
+  assert.equal((await runAction(git, root, { kind: 'tag', hash: hashes[0], name: 'v1' })).ok, true)
+  assert.equal((await runAction(git, root, { kind: 'branch', hash: hashes[0], name: 'feature/x', checkout: true })).ok, true)
   assert.equal(sh(root, 'branch', '--show-current'), 'feature/x')
-  assert.equal((await runAction(git, { kind: 'cherryPick', hashes: [hashes[1]] })).ok, true)
+  assert.equal((await runAction(git, root, { kind: 'cherryPick', hashes: [hashes[1]] })).ok, true)
   assert.deepEqual(subjects(root), ['c2', 'c1'])
-  assert.equal((await runAction(git, { kind: 'revert', hashes: [sh(root, 'rev-parse', 'HEAD')] })).ok, true)
+  assert.equal((await runAction(git, root, { kind: 'revert', hashes: [sh(root, 'rev-parse', 'HEAD')] })).ok, true)
   assert.match(subjects(root)[0], /^Revert "c2"/)
-  assert.equal((await runAction(git, { kind: 'branch', hash: hashes[0], name: 'bad name', checkout: false })).ok, false)
-  assert.equal((await runAction(git, { kind: 'checkout', target: 'main' })).ok, true)
+  assert.equal((await runAction(git, root, { kind: 'branch', hash: hashes[0], name: 'bad name', checkout: false })).ok, false)
+  assert.equal((await runAction(git, root, { kind: 'checkout', target: 'main' })).ok, true)
   assert.equal(sh(root, 'branch', '--show-current'), 'main')
 })
 
@@ -247,18 +251,13 @@ test('create patch exports the selected commits oldest first, applies cleanly an
 })
 test('diff tab anchors are named after the file and commit, with the folder when names clash', () => {
   const files = [{ status: 'M', path: 'src/ui/index.ts' }, { status: 'A', path: 'src/worker/index.ts' }, { status: 'M', path: 'a:b?.txt' }]
-  assert.equal(diffAnchorName(files, 0, '0123456789abcdef'), 'index.ts (ui) @01234567.gitdiff')
-  assert.equal(diffAnchorName(files, 2, '0123456789abcdef'), 'a_b_.txt @01234567.gitdiff')
+  assert.equal(diffAnchorName(files, 0, '0123456789abcdef'), 'index.ts (ui) @01234567.gtdiff')
+  assert.equal(diffAnchorName(files, 2, '0123456789abcdef'), 'a_b_.txt @01234567.gtdiff')
   const dir = mkdtempSync(join(tmpdir(), 'gitlog-ws-'))
-  const workspaces = [
-    { id: 'other', name: 'x', path: tmpdir(), branch: null, hostId: null },
-    { id: 'ws', name: 'x', path: dir, branch: null, hostId: null }
-  ]
-  assert.equal(pickWorkspace(workspaces, dir)?.id, 'ws')
-  assert.equal(pickWorkspace(workspaces, dir, 'other')?.id, 'ws')
   const path = writeDiffAnchor(dir, { root: dir, hash: '0123456789abcdef', files, index: 1, workspaceId: 'ws' })
-  assert.equal(path, '.orca-git-log/index.ts (worker) @01234567.gitdiff')
+  assert.equal(path, '.orca-git-tools/index.ts (worker) @01234567.gtdiff')
   assert.deepEqual(JSON.parse(readFileSync(join(dir, path), 'utf8')), { root: dir, hash: '0123456789abcdef', files, index: 1 })
+  assert.equal(diffAnchorName(files, 0, '0'.repeat(40), 'api'), 'index.ts (ui) - api, uncommitted.gtdiff')
   assert.throws(() => validDiffRequest({ root: dir, hash: 'zz', files, index: 0 }))
   rmSync(dir, { recursive: true, force: true })
 })
@@ -274,7 +273,7 @@ test('push sends HEAD, publishes the branch and reports ahead/behind', async () 
   assert.ok(plan.ok)
   assert.equal(plan.publish, true)
   assert.equal(plan.commits.length, 2)
-  const pushed = await runAction(git, { kind: 'push', branch: plan.branch, hash: plan.hash, remote: plan.remote, remoteBranch: plan.remoteBranch, setUpstream: true })
+  const pushed = await runAction(git, root, { kind: 'push', branch: plan.branch, hash: plan.hash, remote: plan.remote, remoteBranch: plan.remoteBranch, setUpstream: true })
   assert.equal(pushed.ok, true, pushed.message)
   assert.equal(sh(root, `--git-dir=${remote}`, 'rev-parse', 'main'), plan.hash)
   writeFileSync(join(root, 'f3.txt'), '3\n')
@@ -290,9 +289,9 @@ test('push sends HEAD, publishes the branch and reports ahead/behind', async () 
   const diverged = await checkPush(git)
   assert.ok(diverged.ok)
   assert.equal(diverged.lost.length, 1)
-  const refused = await runAction(git, { kind: 'push', branch: 'main', hash: diverged.hash, remote: 'origin', remoteBranch: 'main', setUpstream: false })
+  const refused = await runAction(git, root, { kind: 'push', branch: 'main', hash: diverged.hash, remote: 'origin', remoteBranch: 'main', setUpstream: false })
   assert.equal(refused.ok, false)
-  const forced = await runAction(git, { kind: 'push', branch: 'main', hash: diverged.hash, remote: 'origin', remoteBranch: 'main', setUpstream: false, force: true, expect: diverged.remoteHash! })
+  const forced = await runAction(git, root, { kind: 'push', branch: 'main', hash: diverged.hash, remote: 'origin', remoteBranch: 'main', setUpstream: false, force: true, expect: diverged.remoteHash! })
   assert.equal(forced.ok, true, forced.message)
   assert.equal(sh(root, `--git-dir=${remote}`, 'rev-parse', 'main'), diverged.hash)
 })
@@ -305,15 +304,15 @@ test('deleting an unmerged branch asks for force; rename and merge work', async 
   sh(root, 'add', '.')
   sh(root, 'commit', '-q', '-m', 'topic work')
   sh(root, 'checkout', '-q', 'main')
-  assert.equal((await runAction(git, { kind: 'renameBranch', name: 'topic', newName: 'feature/topic' })).ok, true)
-  const refused = await runAction(git, { kind: 'deleteBranch', name: 'feature/topic' })
+  assert.equal((await runAction(git, root, { kind: 'renameBranch', name: 'topic', newName: 'feature/topic' })).ok, true)
+  const refused = await runAction(git, root, { kind: 'deleteBranch', name: 'feature/topic' })
   assert.equal(refused.ok, false)
   assert.equal(refused.needsForce, true)
-  const merged = await runAction(git, { kind: 'merge', ref: 'refs/heads/feature/topic' })
+  const merged = await runAction(git, root, { kind: 'merge', ref: 'refs/heads/feature/topic' })
   assert.equal(merged.ok, true, merged.message)
   assert.ok(files(root).includes('topic.txt'))
-  assert.equal((await runAction(git, { kind: 'deleteBranch', name: 'feature/topic' })).ok, true)
-  assert.equal((await runAction(git, { kind: 'deleteBranch', name: 'main' })).ok, false)
+  assert.equal((await runAction(git, root, { kind: 'deleteBranch', name: 'feature/topic' })).ok, true)
+  assert.equal((await runAction(git, root, { kind: 'deleteBranch', name: 'main' })).ok, false)
   assert.equal(hashes.length, 2)
 })
 
@@ -322,9 +321,9 @@ test('checkout with stash keeps the changes in a stash', async () => {
   const git = createGit(root)
   sh(root, 'branch', 'other', hashes[0])
   writeFileSync(join(root, 'f2.txt'), 'changed\n')
-  const blocked = await runAction(git, { kind: 'checkout', target: 'other' })
+  const blocked = await runAction(git, root, { kind: 'checkout', target: 'other' })
   assert.equal(blocked.ok, false)
-  const done = await runAction(git, { kind: 'checkout', target: 'other', stash: true })
+  const done = await runAction(git, root, { kind: 'checkout', target: 'other', stash: true })
   assert.equal(done.ok, true, done.message)
   assert.equal(sh(root, 'rev-parse', '--abbrev-ref', 'HEAD'), 'other')
   assert.match(sh(root, 'stash', 'list'), /before checking out other/)

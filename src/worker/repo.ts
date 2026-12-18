@@ -1,7 +1,8 @@
-import { existsSync } from 'node:fs'
-import { basename, isAbsolute, resolve } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { readdir, readFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { RepoInfo, RepoResult, WorkspaceChoice } from '../shared/protocol.ts'
+import type { RepoInfo, ReposResult, SkippedRepo, WorkspaceChoice } from '../shared/protocol.ts'
 import { createGit, type Git } from './git.ts'
 import { readHead } from './log.ts'
 import { operationInProgress } from './rebase.ts'
@@ -95,35 +96,186 @@ export async function focusedWorkspace(
   return { id: match.workspace.id, path: match.workspace.path }
 }
 
+/** True when `path` is `folder` or inside it. */
+export function pathInside(path: string, folder: string): boolean {
+  const way = relative(folder, path)
+  return way === '' || (way !== '..' && !way.startsWith(`..${sep}`) && !isAbsolute(way))
+}
+
+const real = (path: string) => {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+export const localWorkspaces = async (orca: OrcaWorkerApi) =>
+  ((await orca.host.call('workspace.list', {})) as { workspaces: ListedWorkspace[] }).workspaces.filter(isLocal)
+
+/**
+ * The checked-out repository `path` is in. Only one with a `.git` of its own: a project can carry a
+ * folder that looks like a bare repository, and git would run the programs its settings name.
+ */
 export async function toplevel(path: string, gitPath: string): Promise<string | null> {
-  const result = await createGit(path, gitPath).run(['rev-parse', '--show-toplevel'])
-  return result.ok ? resolve(result.stdout.trim()) : null
+  const result = await createGit(path, gitPath).run(['-c', 'safe.bareRepository=explicit', 'rev-parse', '--show-toplevel'])
+  if (!result.ok) return null
+  const root = resolve(result.stdout.replace(/\r?\n$/, ''))
+  return existsSync(join(root, '.git')) ? root : null
 }
 
-export async function describeRepo(git: Git, root: string, workspaceId: string | null): Promise<RepoInfo> {
-  const [head, operation] = await Promise.all([readHead(git), operationInProgress(git)])
-  return { root, name: basename(root), workspaceId, head, operation }
+const SKIP = new Set(['node_modules', 'vendor', 'bower_components', 'Pods', 'DerivedData', '__pycache__', 'venv', 'dist', 'build', 'target'])
+const MAX_DEPTH = 4
+const MAX_FOLDERS = 4000
+export const MAX_REPOS = 40
+
+/** Folders under `top` that have a `.git`, nearest first. */
+export async function findRepoFolders(top: string): Promise<{ folders: string[]; truncated: boolean }> {
+  const folders: string[] = []
+  let level = [top]
+  let seen = 0
+  for (let depth = 0; depth <= MAX_DEPTH && level.length; depth++) {
+    const next: string[] = []
+    for (const folder of level) {
+      if (++seen > MAX_FOLDERS) return { folders, truncated: true }
+      const entries = await readdir(folder, { withFileTypes: true }).catch(() => [])
+      if (folder !== top && entries.some((entry) => entry.name === '.git' && !entry.isSymbolicLink())) {
+        if (folders.length >= MAX_REPOS) return { folders, truncated: true }
+        folders.push(folder)
+      }
+      // Links are not followed: they could lead out of the workspace or in circles.
+      for (const entry of entries) if (entry.isDirectory() && !entry.name.startsWith('.') && !SKIP.has(entry.name)) next.push(join(folder, entry.name))
+    }
+    level = next
+  }
+  return { folders, truncated: false }
 }
 
-export async function resolveRepo(
+/**
+ * Settings that make git start programs while only looking at files: filters, and a partial clone, for
+ * which git fetches missing files by itself, through whatever programs the settings name for that.
+ */
+const RUNS = /^(filter\..+\.(clean|smudge|process)|remote\..+\.(promisor|partialclonefilter)|extensions\.partialclone)$/i
+
+/**
+ * Why a repository inside the workspace is left alone, if it is. The workspace folder itself was opened
+ * by the user and Orca runs git in it anyway; one lying deeper may have come with an unpacked archive.
+ */
+async function distrust(git: Git, folder: string, top: string, ownCommon: string | null): Promise<string | null> {
+  const [gitDir, common] = (await git.out(['rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir'])).split(/\r?\n/)
+  const inside = [gitDir, common].every((dir) => pathInside(real(dir), top) || (ownCommon !== null && pathInside(real(dir), real(ownCommon))))
+  if (!inside) {
+    // A linked worktree is known to its repository, which only `git worktree add` there can bring about.
+    const back = await readFile(join(gitDir, 'gitdir'), 'utf8').catch(() => '')
+    if (dirname(real(gitDir)) !== join(real(common), 'worktrees') || real(back.trim()) !== real(join(folder, '.git'))) return 'its git folder is outside the workspace'
+  }
+  const settings = (await git.out(['config', '--list', '--show-scope', '--name-only', '-z'])).split('\0')
+  const own: string[] = []
+  for (let i = 0; i + 1 < settings.length; i += 2) if (settings[i] === 'local' || settings[i] === 'worktree') own.push(settings[i + 1])
+  const program = own.find((name) => RUNS.test(name))
+  return program ? `its own settings can run programs (${program}); allow it with "Trust nested repositories" in the plugin's settings` : null
+}
+
+export const commonDir = async (git: Git) => (await git.out(['rev-parse', '--path-format=absolute', '--git-common-dir'])).replace(/\r?\n$/, '')
+
+const unsupported = async (git: Git) =>
+  (await git.out(['rev-parse', '--show-object-format'])).trim() === 'sha1' ? null : 'repositories with SHA-256 hashes are not supported'
+
+const unusable = async (git: Git, folder: string, top: string, ownCommon: string | null, trustNested: boolean) =>
+  (await unsupported(git)) ?? (trustNested ? null : await distrust(git, folder, top, ownCommon))
+
+export async function resolveRepos(
   orca: OrcaWorkerApi,
   gitPath: string,
-  requested?: string,
-  prefer?: string
-): Promise<RepoResult & { git?: Git }> {
-  let path: string
-  let workspaceId: string | null = null
-  if (requested) {
-    if (!isAbsolute(requested) || !existsSync(requested)) return { ok: false, reason: `${requested} no longer exists.` }
-    path = requested
+  input: { prefer?: string; workspace?: { id: string; path: string } } = {},
+  trustNested = false
+): Promise<{ result: ReposResult; gits: Map<string, Git> }> {
+  const none = (result: ReposResult) => ({ result, gits: new Map<string, Git>() })
+  const listed = await localWorkspaces(orca)
+  let id: string
+  if (input.workspace) {
+    const { id: wanted, path } = input.workspace
+    const found = listed.find((w) => w.id === wanted && w.path === path) ?? listed.find((w) => w.path === path) ?? listed.find((w) => w.id === wanted)
+    if (!found) return none({ ok: false, reason: 'The workspace of this tab is no longer open in Orca.' })
+    id = found.id
   } else {
-    const workspace = await focusedWorkspace(orca, prefer)
-    if ('reason' in workspace) return { ok: false, ...workspace }
-    path = workspace.path
-    workspaceId = workspace.id
+    const focused = await focusedWorkspace(orca, input.prefer)
+    if ('reason' in focused) return none({ ok: false, ...focused })
+    id = focused.id
   }
-  const root = await toplevel(path, gitPath)
-  if (!root) return { ok: false, reason: `${basename(path)} is not a Git repository.` }
+  const workspace = listed.find((w) => w.id === id)
+  if (!workspace) return none({ ok: false, reason: 'This workspace is no longer there.' })
+  const top = real(workspace.path)
+  const [own, { folders, truncated }] = await Promise.all([toplevel(top, gitPath), findRepoFolders(top)])
+  const repos: RepoInfo[] = []
+  const gits = new Map<string, Git>()
+  const shared = new Set<string>()
+  const skipped: SkippedRepo[] = []
+  const ownCommon = own ? await commonDir(createGit(own, gitPath)) : null
+  const add = async (root: string, rel: string) => {
+    if (gits.has(root)) return
+    const git = createGit(root, gitPath)
+    const reason = rel ? await unusable(git, root, top, ownCommon, trustNested) : await unsupported(git)
+    if (reason) {
+      skipped.push({ rel: rel || basename(root), reason })
+      return
+    }
+    const common = await commonDir(git)
+    // Another checkout of a repository already listed: its branches and commits are the same ones.
+    if (shared.has(common)) return
+    shared.add(common)
+    gits.set(root, git)
+    repos.push(await describeRepo(git, root, rel, id))
+  }
+  if (own) await add(own, '')
+  for (const folder of folders) {
+    try {
+      const root = await toplevel(folder, gitPath)
+      if (root && root === resolve(folder)) await add(root, relative(top, folder).split(sep).join('/'))
+    } catch (error) {
+      // A broken repository does not hide the others.
+      skipped.push({ rel: relative(top, folder).split(sep).join('/'), reason: error instanceof Error ? error.message : String(error) })
+    }
+  }
+  if (!repos.length) return none({ ok: false, reason: [`There is no Git repository in ${workspace.name}.`, ...skipped.map((repo) => `${repo.rel} was left out: ${repo.reason}.`)].join('\n') })
+  const [first, ...rest] = own ? repos : [null, ...repos]
+  const sorted = rest.filter((repo): repo is RepoInfo => repo !== null).sort((a, b) => a.rel.localeCompare(b.rel))
+  return {
+    result: { ok: true, workspace: { id, name: workspace.name, path: workspace.path }, repos: first ? [first, ...sorted] : sorted, truncated, skipped },
+    gits
+  }
+}
+
+/** A git runner for a root a page names: a repository of a workspace open in Orca, nothing else. */
+export async function openRepo(orca: OrcaWorkerApi, gitPath: string, root: string, trustNested = false): Promise<Git> {
+  const refuse = (why: string) => new Error(`${root} is not a Git repository of an open workspace${why}.`)
+  const tops = isAbsolute(root) ? (await localWorkspaces(orca)).map((w) => real(w.path)) : []
+  const holding = tops.filter((top) => pathInside(root, top) || pathInside(top, root))
+  if (!holding.length || (await toplevel(root, gitPath)) !== root) throw refuse('')
   const git = createGit(root, gitPath)
-  return { ok: true, repo: await describeRepo(git, root, workspaceId), git }
+  let problem: string | null = null
+  for (const top of holding) {
+    // The repository a workspace folder is in, as opposed to one lying somewhere below it.
+    if (pathInside(top, root)) problem = await unsupported(git)
+    else {
+      const own = await toplevel(top, gitPath)
+      problem = await unusable(git, root, top, own ? await commonDir(createGit(own, gitPath)) : null, trustNested)
+    }
+    if (!problem) return git
+  }
+  throw refuse(`: ${problem}`)
+}
+
+async function describeRepo(git: Git, root: string, rel: string, workspaceId: string): Promise<RepoInfo> {
+  const [head, operation] = await Promise.all([readHead(git), operationInProgress(git)])
+  return { root, name: basename(root), rel, workspaceId, head, operation }
+}
+
+/** The open workspace that holds `path`; the one asked for when it does, else the innermost. */
+export async function workspaceOf(orca: OrcaWorkerApi, path: string, prefer?: string): Promise<(Workspace & { rel: string }) | null> {
+  const holding = (await localWorkspaces(orca))
+    .filter((w) => pathInside(path, real(w.path)))
+    .sort((a, b) => Number(b.id === prefer) - Number(a.id === prefer) || b.path.length - a.path.length)
+  const found = holding[0]
+  return found ? { id: found.id, path: found.path, rel: relative(real(found.path), path).split(sep).join('/') } : null
 }

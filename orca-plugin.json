@@ -1,28 +1,27 @@
 {
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
-  "id": "git-log",
-  "name": "Git Log",
-  "version": "0.3.1",
-  "description": "Git log: commit graph, branches, filters, details and file diffs, with multi-select squash, fixup, drop, reword, interactive rebase, cherry-pick, revert and reset from a right-click menu.",
+  "id": "git-tools",
+  "name": "Git Tools",
+  "version": "1.0.0",
+  "description": "PhpStorm-style Git for Orca: one log for every repository of the workspace with a commit graph, a commit panel, side-by-side diffs, stash, pull and push, and safe history rewriting from a right-click menu.",
   "license": "MIT",
-  "repository": "https://github.com/emamalet/Orca-git-log-panel",
+  "repository": "https://github.com/RozmetovJasur/orca-git-tools",
   "icon": "images/icon.png",
-  "cover": { "path": "images/cover.png", "alt": "Git Log title and logo next to the commit graph with three selected commits and the right-click menu to squash, fixup or drop them" },
-  "screenshots": [
-    { "path": "images/log-dark.png", "alt": "Commit log with three selected commits and the right-click menu open", "caption": "Multi-select commits and rewrite them from the context menu", "theme": "dark" },
-    { "path": "images/diff-dark.png", "alt": "Side-by-side diff of a TypeScript file with added and removed lines highlighted", "caption": "Double-click a changed file to see its diff, side by side or unified", "theme": "dark" },
-    { "path": "images/rebase-dark.png", "alt": "Interactive rebase dialog listing four commits with pick actions", "caption": "Interactive rebase: reorder, squash, fixup, reword or drop", "theme": "dark" },
-    { "path": "images/log-light.png", "alt": "Commit graph with branch tree and commit details in the light theme", "caption": "Commit graph, branch tree and details", "theme": "light" }
-  ],
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.291"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker/main.ts",
   "contributes": {
     "panels": [
+      {
+        "id": "commit",
+        "title": "Commit",
+        "icon": "check",
+        "entry": "src/ui/commit.html"
+      },
       {
         "id": "log",
         "title": "Git Log",
@@ -34,18 +33,26 @@
       {
         "id": "log-tab",
         "title": "Git Log",
-        "extensions": [".gitlog"],
+        "extensions": [
+          ".gtlog"
+        ],
         "entry": "src/ui/editor.html"
       },
       {
         "id": "diff-tab",
         "title": "Git Diff",
-        "extensions": [".gitdiff"],
+        "extensions": [
+          ".gtdiff"
+        ],
         "entry": "src/ui/diff.html"
       }
     ],
     "commands": [
-      { "id": "open-tab", "title": "Git Log: Open in Editor Tab", "when": "workspace" }
+      {
+        "id": "open-tab",
+        "title": "Git Tools: Open the Log in an Editor Tab",
+        "when": "workspace"
+      }
     ],
     "settings": [
       {
@@ -64,12 +71,25 @@
         "default": 300,
         "minimum": 50,
         "maximum": 2000
+      },
+      {
+        "key": "trustNested",
+        "title": "Trust nested repositories",
+        "description": "Also show repositories inside the workspace folder whose own git settings run programs (filters such as a locally installed Git LFS) or whose git folder is elsewhere. Turn on only when you know where they come from.",
+        "type": "boolean",
+        "default": false
       }
     ]
   },
   "capabilities": [
-    { "kind": "workspace:read" },
-    { "kind": "workspace:write" },
-    { "kind": "settings:own" }
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "settings:own"
+    }
   ]
 }

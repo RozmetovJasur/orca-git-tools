@@ -29,6 +29,7 @@ async function start(): Promise<void> {
     index: req.index,
     mode: prefs.mode,
     wholeFile: prefs.wholeFile,
+    working: req.working === true,
     embedded: true,
     onPrefs: (mode, wholeFile) => localStorage.setItem(PREFS_KEY, JSON.stringify({ mode, wholeFile }))
   })

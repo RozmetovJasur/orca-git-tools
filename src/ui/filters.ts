@@ -1,12 +1,14 @@
-import type { LogFilter, RefsResult } from '../shared/protocol.ts'
 import { h, icon } from './dom.ts'
 import { showPopover } from './menu.ts'
+import { repoColorVar, type MergedRefs, type RepoState, type UiFilter } from './repos.ts'
 
 export interface FilterHost {
-  filter: LogFilter
-  refs: RefsResult | null
+  filter: UiFilter
+  /** Branches and users of every repository, merged by name. */
+  refs: MergedRefs | null
+  repos: RepoState[]
   /** Applies a filter change and reloads the log. */
-  apply(change: Partial<LogFilter>): void
+  apply(change: Partial<UiFilter>): void
 }
 
 const DAY = 86_400
@@ -119,7 +121,7 @@ export function createFilterBar(host: FilterHost) {
       checklist(
         anchor,
         [
-          { values: refs.head.hash ? [{ value: 'HEAD', label: 'HEAD (Current Branch)' }] : [] },
+          { values: refs.head.length ? [{ value: 'HEAD', label: 'HEAD (Current Branch)' }] : [] },
           { title: 'Local', values: refs.locals.map((r) => item(r.full, r.name, 'local')) },
           { title: 'Remote', values: refs.remotes.map((r) => item(r.full, r.name, 'remote')) },
           { title: 'Tags', values: refs.tags.map((r) => item(r.full, r.name, 'tag')) }
@@ -131,6 +133,26 @@ export function createFilterBar(host: FilterHost) {
     () => host.apply({ branches: [] })
   )
 
+  const repo = filterButton(
+    'Repository',
+    (anchor) =>
+      checklist(
+        anchor,
+        [
+          {
+            values: host.repos.map((r) => ({
+              value: r.info.root,
+              label: r.label,
+              icon: h('span', { class: 'swatch', style: `background:${repoColorVar(r.color)}` })
+            }))
+          }
+        ],
+        host.filter.repos ?? [],
+        (values) => host.apply({ repos: values })
+      ),
+    () => host.apply({ repos: [] })
+  )
+
   const user = filterButton(
     'User',
     (anchor) => {
@@ -140,8 +162,8 @@ export function createFilterBar(host: FilterHost) {
       checklist(
         anchor,
         [
-          { values: me ? [{ value: me, label: `me (${me})` }] : [] },
-          { title: 'Users', values: refs.users.filter((u) => u !== me).map((u) => ({ value: u, label: u })) }
+          { values: me.map((m) => ({ value: m, label: `me (${m})` })) },
+          { title: 'Users', values: refs.users.filter((u) => !me.includes(u)).map((u) => ({ value: u, label: u })) }
         ],
         host.filter.users ?? [],
         (values) => host.apply({ users: values })
@@ -232,12 +254,15 @@ export function createFilterBar(host: FilterHost) {
   )
 
   return {
-    elements: [branch.el, user.el, date.el, paths.el],
+    elements: [branch.el, repo.el, user.el, date.el, paths.el],
     /** Syncs the button labels with the current filter. */
     update() {
       const f = host.filter
       const branches = (f.branches ?? []).map(shortRef)
       branch.set(summary('Branch', branches), branches.length > 0)
+      const names = (f.repos ?? []).map((root) => host.repos.find((r) => r.info.root === root)?.label ?? root)
+      repo.set(summary('Repository', names), names.length > 0)
+      repo.el.hidden = host.repos.length < 2
       user.set(summary('User', f.users ?? []), (f.users ?? []).length > 0)
       if (!f.since && !f.until) dateLabel = ''
       date.set(dateLabel ? `Date: ${dateLabel}` : 'Date', Boolean(f.since || f.until))

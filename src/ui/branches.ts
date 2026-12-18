@@ -1,18 +1,26 @@
-import type { BranchRef, RefsResult } from '../shared/protocol.ts'
 import { h, icon } from './dom.ts'
 import { groupRemotes } from './format.ts'
+import type { MergedRef, MergedRefs } from './repos.ts'
+
+/** A branch-tree entry: a merged ref, or HEAD. */
+export type TreeRef = Omit<MergedRef, 'kind'> & { kind: MergedRef['kind'] | 'head' }
 
 export interface BranchesHost {
-  refs: RefsResult | null
+  refs: MergedRefs | null
+  /** Roots whose current branch is `name`. */
+  currentIn(name: string): string[]
+  /** HEAD's commit in a repository. */
+  headHash(root: string): string | null
+  repoLabel(root: string): string
   /** Full ref names the log is filtered to. */
   filtered: string[]
   collapsed: Set<string>
   onCollapse(): void
   /** Double click or the locate button: select the ref's commit in the log. */
-  select(hash: string): void
+  select(root: string, hash: string): void
   /** Click: show only this ref (again: show all); additive (Ctrl/Cmd+click) adds or removes it. */
   toggleFilter(full: string, additive: boolean): void
-  menu(event: MouseEvent, ref: BranchRef & { kind: 'local' | 'remote' | 'tag' | 'head' }): void
+  menu(event: MouseEvent, ref: TreeRef): void
 }
 
 export function renderBranches(container: HTMLElement, host: BranchesHost, query: string): void {
@@ -48,9 +56,12 @@ export function renderBranches(container: HTMLElement, host: BranchesHost, query
     return open
   }
 
-  const leaf = (ref: BranchRef, kind: 'local' | 'remote' | 'tag' | 'head', label: string, depth: number, current = false) => {
+  const leaf = (ref: Omit<MergedRef, 'kind'>, kind: TreeRef['kind'], label: string, depth: number, current = false) => {
     const filtered = host.filtered.includes(ref.full)
     const what = kind === 'tag' ? 'tag' : 'branch'
+    const first = ref.roots[0]
+    const hash = first ? ref.hashes[first] : undefined
+    const partial = refs.total > 1 && ref.roots.length < refs.total
     rows.push(
       h(
         'div',
@@ -61,6 +72,7 @@ export function renderBranches(container: HTMLElement, host: BranchesHost, query
           'aria-selected': String(filtered),
           title: [
             ref.full + (ref.upstream ? `\nTracking ${ref.upstream}` : ''),
+            refs.total > 1 ? `In: ${ref.roots.map(host.repoLabel).join(', ')}` : '',
             '',
             filtered ? 'Click: show all branches again' : `Click: show only this ${what}`,
             `Ctrl+click: ${filtered ? 'remove it from' : 'add it to'} the shown branches`,
@@ -71,7 +83,7 @@ export function renderBranches(container: HTMLElement, host: BranchesHost, query
             if (event.detail > 1) return
             host.toggleFilter(ref.full, event.ctrlKey || event.metaKey)
           },
-          ondblclick: () => ref.hash && host.select(ref.hash),
+          ondblclick: () => first && hash && host.select(first, hash),
           oncontextmenu: (event: MouseEvent) => {
             event.preventDefault()
             host.menu(event, { ...ref, kind })
@@ -79,8 +91,9 @@ export function renderBranches(container: HTMLElement, host: BranchesHost, query
         },
         current ? icon('star', 'ic-head') : icon(kind === 'tag' ? 'tag' : 'branch', `ic-${kind}`),
         h('span', { class: 'label' }, label),
+        partial ? h('span', { class: 'repos' }, `(${ref.roots.map(host.repoLabel).join(', ')})`) : null,
         h('span', { class: 'spacer' }),
-        ref.hash
+        hash
           ? h(
               'button',
               {
@@ -88,7 +101,7 @@ export function renderBranches(container: HTMLElement, host: BranchesHost, query
                 title: 'Go to its latest commit',
                 onclick: (event: MouseEvent) => {
                   event.stopPropagation()
-                  host.select(ref.hash!)
+                  host.select(first, hash)
                 },
                 ondblclick: (event: MouseEvent) => event.stopPropagation()
               },
@@ -100,14 +113,16 @@ export function renderBranches(container: HTMLElement, host: BranchesHost, query
     )
   }
 
-  if (refs.head.hash && matches('HEAD')) {
-    leaf({ name: 'HEAD', full: 'HEAD', hash: refs.head.hash }, 'head', 'HEAD (Current Branch)', 0, true)
+  if (refs.head.length && matches('HEAD')) {
+    const hashes: Record<string, string> = {}
+    for (const root of refs.head) hashes[root] = host.headHash(root) ?? ''
+    leaf({ name: 'HEAD', full: 'HEAD', roots: refs.head, hashes }, 'head', 'HEAD (Current Branch)', 0, true)
   }
 
   /** Branches as folders by name prefix (`feature/x` under `feature`), folders first. */
-  const nested = (items: { ref: BranchRef; rest: string }[], id: string, depth: number, kind: 'local' | 'remote') => {
-    const folders = new Map<string, { ref: BranchRef; rest: string }[]>()
-    const plain: { ref: BranchRef; rest: string }[] = []
+  const nested = (items: { ref: MergedRef; rest: string }[], id: string, depth: number, kind: 'local' | 'remote') => {
+    const folders = new Map<string, { ref: MergedRef; rest: string }[]>()
+    const plain: { ref: MergedRef; rest: string }[] = []
     for (const item of items) {
       const slash = item.rest.indexOf('/')
       if (slash < 0) plain.push(item)
@@ -120,7 +135,7 @@ export function renderBranches(container: HTMLElement, host: BranchesHost, query
     for (const [name, list] of [...folders].sort(([a], [b]) => a.localeCompare(b))) {
       if (group(`${id}/${name}`, name, depth, list.length, true)) nested(list, `${id}/${name}`, depth + 1, kind)
     }
-    for (const { ref, rest } of plain) leaf(ref, kind, rest, depth, kind === 'local' && ref.name === refs.head.branch)
+    for (const { ref, rest } of plain) leaf(ref, kind, rest, depth, kind === 'local' && host.currentIn(ref.name).length > 0)
   }
 
   const locals = refs.locals.filter((r) => matches(r.name))

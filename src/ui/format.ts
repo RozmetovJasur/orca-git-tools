@@ -1,4 +1,4 @@
-import type { BranchRef, CommitRow } from '../shared/protocol.ts'
+import type { CommitRow } from '../shared/protocol.ts'
 
 const pad = (n: number) => String(n).padStart(2, '0')
 const hhmm = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`
@@ -90,8 +90,8 @@ export function reachableFrom(head: string | null, rows: CommitRow[]): Set<strin
 }
 
 /** Remote branches grouped by remote name, for the branches tree. */
-export function groupRemotes(remotes: BranchRef[]): Map<string, BranchRef[]> {
-  const groups = new Map<string, BranchRef[]>()
+export function groupRemotes<T extends { name: string }>(remotes: T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>()
   for (const ref of remotes) {
     const remote = ref.name.slice(0, ref.name.indexOf('/')) || ref.name
     groups.set(remote, [...(groups.get(remote) ?? []), ref])

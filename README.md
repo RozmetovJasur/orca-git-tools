@@ -1,103 +1,82 @@
-# Git Log for Orca
+# Git Tools (Orca plugin)
 
-![Git Log for Orca: commit graph and right-click menu to squash, fixup or drop commits](images/cover.png)
+Git for [Orca](https://www.onorca.dev) in the spirit of PhpStorm: one log for all repositories of a workspace, a
+commit panel, side-by-side diffs, stashes, pull and push, and history rewriting from a right-click menu.
 
-An [Orca](https://www.onorca.dev) plugin that adds a full **Git Log** view to Orca:
-a colored commit graph with branch and tag labels, author/date/hash columns, filters, a branch tree,
-a details pane with file diffs, and a right-click menu to rewrite history on a multi-selection.
+![One log for all repositories, with the details of a commit](docs/log.png)
 
-![Git Log with a multi-selection and its context menu](images/log-dark.png)
-
-![Side-by-side diff of a changed file](images/diff-dark.png)
-
-![Interactive rebase dialog](images/rebase-dark.png)
-
-![Light theme](images/log-light.png)
-
-## Features
-
-- **Commit graph**: colored lanes, merges, ref labels (`origin & main`, tags, HEAD), commits not
-  reachable from HEAD are dimmed.
-- **Filters**: text or hash (with regex `.*` and match case `Cc`), Branch, User, Date and Paths.
-- **Branch tree**: Local, Remote and Tags; click a branch to show only its commits (click it again, or
-  **Show all**, to see every branch; Ctrl+click to show several), double-click it or use its locate
-  button to jump to its latest commit, right-click to check it out. The shown branches are highlighted.
-  Branches named with slashes (`feature/auth`) are grouped in folders. Right-click a branch to check it
-  out, merge it into the current branch, rebase the current branch onto it, rename or delete it.
-- **Status, Fetch and Push**: the toolbar shows the current branch, how many commits it is behind (↙)
-  and ahead (↗) of its upstream, and any rebase/merge in progress (click it to jump to HEAD). **Fetch**
-  runs `git fetch --all --prune`; **Push** lists the commits to send, lets you pick the remote and the
-  remote branch (publishing a new branch sets its upstream), and warns before a force push
-  (`--force-with-lease`) when the remote has commits you do not have.
-- **Safe checkout**: with uncommitted changes, choose to stash them first or carry them over.
-- **Details pane**: message, author, committer, refs and parents of the selected commit, and its changed
-  files as a folder tree (single-child folders joined, file counts, fold/unfold, expand/collapse all).
-- **Diff viewer**: double-click a changed file (or press Enter on it) to open what the commit changed
-  in its own editor tab, side by side or unified, with changed words highlighted. Toggle **Whole file** for full context,
-  jump between changes with F7 / Shift+F7 and between files with Alt+↑ / Alt+↓. Where a tab cannot open
-  (no local workspace), it shows over the log instead and Esc closes it.
-  Merge commits are compared with their first parent.
-- **Multi-select**: click, Ctrl/⌘-click, Shift-click, arrows, Page Up/Down, Home/End, Ctrl+A. The details
-  pane then lists every file the selected commits change, and its diff spans the whole selection.
-- **Right-click menu** with icons (or Shift+F10):
-  - Copy Revision Number (Ctrl+C), Cherry-Pick, Create Patch… (`git format-patch` of the selection,
-    oldest first, saved to a file or copied to the clipboard)
-  - Checkout Revision, checkout a branch at that commit, check out a remote branch as local
-  - Reset Current Branch to Here… (soft / mixed / hard / keep), Revert Commits, Undo Commit
-  - Edit Commit Message…, Fixup, Squash Commits…, Drop Commits, Interactively Rebase from Here…
-  - New Branch…, New Tag…
-- **Undo** banner after each rewrite (resets back to the previous HEAD with `--keep`).
-- Commits already pushed to a remote branch trigger a warning before they are rewritten.
-- Live refresh when the repository changes (commits, checkouts, fetches, rebases from a terminal).
-
-## Where it shows
-
-- **Right sidebar panel** "Git Log": a compact layout that drops columns as the panel narrows.
-- **Editor tab**: run **Git Log: Open in Editor Tab** from the command palette (or click the ↗ button
-  in the panel) for the full-width layout with the branch tree. It opens a small anchor file,
-  `.orca-git-log.gitlog`, at the workspace root; the plugin adds it to `.git/info/exclude` so it never
-  shows up as untracked. Diff tabs open similar files from a .orca-git-log/ folder (the newest 40
-  are kept), excluded the same way.
+A fork of [Git Log for Orca](https://github.com/emamalet/orca-git-log-panel) 0.3.1 by Emilien Mamalet (MIT): the
+commit graph, filters, diff viewer and history rewriting come from there; many repositories, commits, rollback,
+stashes and pull are new.
 
 ## Install
 
-```sh
-orca plugin install https://github.com/emamalet/Orca-git-log-panel
+```bash
+orca plugin install RozmetovJasur/orca-git-tools
 ```
 
-Requires Orca 1.4.248 or later and `git` on the `PATH` (or set **Git executable** in the plugin
-settings). The plugin runs as a `trusted-worker`: it starts `git` with your user account.
+On Linux the command may be `orca-ide` (`orca` is often the GNOME screen reader). The plugin runs its own worker
+process with your user's rights (it starts `git`), so Orca lists what it may do and asks you to approve each version.
+Needs Orca 1.4.291 or later and git 2.38 or later.
 
-### Develop
+## Getting started
 
-```sh
-orca plugin dev load .          # prints a fingerprint; re-run with --approve <fingerprint>
-orca plugin test .              # worker and graph tests on temporary repositories
-orca plugin validate .
-orca plugin shot local.git-log --panel log
-node scripts/check-release.mjs  # version bump + changelog entry, required on main
+1. Open the **Git Log** panel in Orca's sidebar; its arrow button opens the log in a wide editor tab.
+2. Open the **Commit** panel, tick files, write a message, press **Commit** or **Commit and Push…**.
+3. Right-click commits, branches and files for everything else.
+
+| Commit panel | Uncommitted changes |
+|---|---|
+| ![Files of two repositories chosen for a commit](docs/commit.png) | ![Side-by-side diff of HEAD and the file on disk](docs/diff.png) |
+
+## What it does
+
+- **Log**: every repository found in the workspace folder (four levels deep) in one list, newest first, with a commit
+  graph and a colour per repository. Filter by text, hash, branch, user, date, path and repository.
+- **Branches**: one tree for all repositories. Check out, create, rename, delete, merge, rebase.
+- **Commit details**: changed files as a tree, message, branches that contain the commit, history of a file.
+- **Commit panel**: files of all repositories with checkboxes; amend; skip hooks; one message for several repositories.
+- **Diff**: committed and uncommitted changes, side by side or unified, whole file, next and previous change and file.
+- **Update and share**: fetch, pull (merge or rebase), push with the list of commits, publishing a new branch.
+- **Rewrite**: cherry-pick, revert, reset, undo commit, edit message, squash, fixup, drop, interactive rebase, patches.
+- **Stash**: stash chosen files or everything, look inside, apply, pop, drop.
+
+## How it treats your work
+
+- Nothing is fetched, committed, pushed or changed by itself.
+- A commit holds exactly the files you ticked, as they are on disk. What else you staged stays staged. If a hook
+  refuses, nothing has changed.
+- An action is refused when another branch or commit was checked out since you looked, by an agent for example.
+- **Rollback** and **Delete** keep a copy in the repository's git folder (the newest 50) and offer Undo.
+- A merge, rebase, cherry-pick or revert that meets a conflict is aborted. A stash that conflicts is kept.
+- If Orca ends in the middle of a commit or rollback, the plugin puts things right when it next opens the repository.
+- Force push asks, uses a lease, and is never offered for several repositories at once.
+
+## Limits
+
+- Conflicts are not resolved in the plugin, and parts of a file cannot be committed separately yet.
+- Repositories deeper in the workspace whose own settings run programs (filters), or whose git folder is elsewhere, are
+  left out until you turn on **Trust nested repositories** in the plugin's settings.
+- A hook that clears git's environment and then runs `git add` fails, as it does with `git commit -- file`.
+- Repositories with SHA-256 hashes are not supported. A cherry-pick of several commits that stopped is finished in a
+  terminal.
+- Local workspaces only, no SSH or paired hosts.
+- Very large diffs are cut; at most 5000 changed files are listed per repository.
+- Tested on Linux. Not tested on macOS or Windows.
+
+## Development
+
+```bash
+npm install
+npm run types && npm run typecheck
+npm test                      # worker and module tests, on temporary repositories
+npm run test:ui               # the pages in headless Google Chrome, answered by the real worker
+node tests/e2e/harness.mjs    # a demo workspace in a normal browser
 ```
 
-Contributions are welcome: read [CONTRIBUTING.md](CONTRIBUTING.md) first (every change to `main`
-ships as a new version with a changelog entry).
-
-## How history rewriting works
-
-Squash, fixup, drop, reword and the interactive rebase dialog all run `git rebase -i --autostash`
-with a generated todo list (`GIT_SEQUENCE_EDITOR`) and messages written to a file, so no editor ever
-opens. The selection must be a run of non-merge commits on the current branch. If the rebase stops on
-a conflict it is aborted, and the branch is left exactly as it was.
-
-## Limitations
-
-- Local workspaces only: SSH and paired-host workspaces are not supported yet. WSL folders opened from
-  Windows (`\\wsl.localhost\...`) work through Git for Windows, which is slower there than inside WSL.
-- The diff viewer is read-only, and very large diffs are cut after 20,000 lines.
-- Conflicts during a rewrite, cherry-pick or revert are not resolved in the panel; the operation is
-  aborted (or, when Git is left mid-operation by a terminal command, a banner says so).
-- When several workspaces share the same name and branch, the panel matches the focused one through
-  its terminal titles; if that is not enough it asks you to pick, and remembers the choice.
+`src/shared/protocol.ts` is the contract between the pages (`src/ui/`) and the worker (`src/worker/`). Orca runs the
+TypeScript as it is: there is no build step and there are no runtime dependencies.
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).

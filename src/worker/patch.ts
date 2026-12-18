@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute } from 'node:path'
 import type { PatchResult } from '../shared/protocol.ts'
+import { diskPath, lstat } from './changes.ts'
 import type { Git } from './git.ts'
 
 /** Frame responses are capped at 1 MiB; bigger patches can only be saved. */
@@ -32,12 +33,20 @@ export async function formatPatch(git: Git, hashes: string[]): Promise<{ text: s
 export async function createPatch(git: Git, root: string, hashes: string[], path?: string, overwrite = false): Promise<PatchResult> {
   const { text, name } = await formatPatch(git, hashes)
   if (!path) {
-    return text.length > MAX_PATCH_TEXT ? { ok: true, name, size: text.length, tooLarge: true } : { ok: true, name, size: text.length, text }
+    return Buffer.byteLength(JSON.stringify(text)) > MAX_PATCH_TEXT ? { ok: true, name, size: text.length, tooLarge: true } : { ok: true, name, size: text.length, text }
   }
   if (typeof path !== 'string' || !path.trim()) return { ok: false, reason: 'Enter a file path.' }
-  const target = resolve(root, path.trim())
-  if (existsSync(target) && !overwrite) return { ok: false, exists: true, reason: `${target} already exists.` }
+  const file = path.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '')
+  if (isAbsolute(file) || file.split('/').includes('..')) {
+    return { ok: false, reason: 'Enter a path inside the repository, or copy the patch to the clipboard.' }
+  }
+  if (file.toLowerCase().split('/').includes('.git')) return { ok: false, reason: 'A patch cannot be saved in the git folder.' }
+  const target = diskPath(root, file)
+  const there = lstat(target)
+  if (there && !there.isFile()) return { ok: false, reason: `${target} is not a plain file.` }
+  if (there && !overwrite) return { ok: false, exists: true, reason: `${target} already exists.` }
   mkdirSync(dirname(target), { recursive: true })
-  writeFileSync(target, text)
+  if (there) unlinkSync(target)
+  writeFileSync(target, text, { flag: 'wx' })
   return { ok: true, name, size: text.length, path: target }
 }

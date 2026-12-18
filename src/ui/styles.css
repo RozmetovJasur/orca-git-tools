@@ -31,6 +31,16 @@
   --ref-remote: #a581d9;
   --ref-tag: #c9a24a;
   --ref-head: #e3b341;
+  --rc0: #6ea8fe;
+  --rc1: #7bd88f;
+  --rc2: #f2b861;
+  --rc3: #d99ae6;
+  --rc4: #ff8a8a;
+  --rc5: #5ed3d3;
+  --rc6: #f59f6e;
+  --rc7: #c3d36a;
+  --rc8: #f08fc0;
+  --rc9: #a0a9ff;
   color-scheme: dark;
 }
 
@@ -48,6 +58,16 @@
   --ref-remote: #7c55c2;
   --ref-tag: #a57c16;
   --ref-head: #b58500;
+  --rc0: #2f6fd8;
+  --rc1: #2e9a4d;
+  --rc2: #b8790a;
+  --rc3: #9a45b8;
+  --rc4: #c93a3a;
+  --rc5: #12868a;
+  --rc6: #c2601f;
+  --rc7: #7a8a12;
+  --rc8: #c2408a;
+  --rc9: #5560d0;
   color-scheme: light;
 }
 
@@ -725,7 +745,7 @@ textarea {
 
 @container log (max-width: 760px) {
   .columns {
-    grid-template-columns: minmax(0, 1fr) var(--author-w, 120px) var(--date-w, 120px) 0;
+    grid-template-columns: minmax(0, 1fr) var(--author-w, 110px) var(--date-w, 136px) 0;
   }
   .columns > .hash {
     display: none;
@@ -734,7 +754,7 @@ textarea {
 
 @container log (max-width: 520px) {
   .columns {
-    grid-template-columns: minmax(0, 1fr) 0 var(--date-w, 128px) 0;
+    grid-template-columns: minmax(0, 1fr) 0 var(--date-w, 136px) 0;
   }
   .columns > .author {
     display: none;
@@ -755,8 +775,45 @@ textarea {
 .details {
   width: var(--details-w, 340px);
   flex: none;
-  overflow: auto;
+  overflow: hidden;
   user-select: text;
+}
+
+.details > .placeholder {
+  overflow: auto;
+}
+
+.d-top {
+  flex: 1 1 0;
+  min-height: 40px;
+  overflow: auto;
+}
+
+.d-bottom {
+  flex: none;
+  min-height: 40px;
+  max-height: 60%;
+  overflow: auto;
+}
+
+.splitter.details-inner {
+  width: auto;
+  height: 1px;
+  cursor: row-resize;
+}
+
+.splitter.details-inner::after {
+  inset: -3px 0;
+}
+
+.details .show-all {
+  cursor: pointer;
+}
+
+.more-files {
+  height: 22px;
+  display: flex;
+  align-items: center;
 }
 
 #app.narrow .details {
@@ -1580,4 +1637,135 @@ textarea.field {
 
 .node-row .ic-folder {
   color: var(--muted-fg);
+}
+/* ---------- Several repositories ---------- */
+
+.swatch {
+  flex: none;
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.repo-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.row .stripe {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+}
+
+#app.multi .cell.subject {
+  padding-left: 7px;
+}
+
+.problems {
+  display: none;
+  flex: none;
+}
+
+.problems.show {
+  display: block;
+}
+
+.problem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--c0) 12%, var(--bg));
+  user-select: text;
+}
+
+.problem.error {
+  background: color-mix(in srgb, var(--danger) 16%, var(--bg));
+}
+
+.problem .text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.problem .icon {
+  flex: none;
+}
+
+.node-row .repos {
+  flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-fg);
+  margin-left: 6px;
+  font-size: 0.92em;
+}
+
+.tool.filter[hidden] {
+  display: none;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 22px;
+  max-width: 260px;
+  padding: 0 2px 0 8px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--primary) 22%, transparent);
+  white-space: nowrap;
+}
+
+.chip[hidden] {
+  display: none;
+}
+
+.chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chip-close {
+  display: inline-flex;
+  border: 0;
+  padding: 2px;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.chip-close:hover {
+  background: var(--tree-hover);
+}
+
+.file.repo-root .name {
+  font-weight: 600;
+}
+
+.pull-repo {
+  height: 24px;
+}
+
+.pull-repo .spacer {
+  flex: 1;
+}
+
+.pull-repo .behind {
+  color: var(--c0);
+}
+
+.busy .pill .btn {
+  margin-left: 8px;
+  padding: 1px 10px;
 }

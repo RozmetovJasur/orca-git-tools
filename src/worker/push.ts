@@ -37,7 +37,9 @@ export async function checkPush(git: Git, remoteChoice?: string, branchChoice?: 
     const remotes = await listRemotes(git)
     if (!remotes.length) return { ok: false, reason: 'This repository has no remote to push to.' }
     const tracking = await git.run(['for-each-ref', `--format=%(upstream:remotename)${'%1f'}%(upstream:remoteref)`, `refs/heads/${head.branch}`])
-    const [upRemote = '', upRef = ''] = tracking.ok ? tracking.stdout.trim().split(FS) : []
+    let [upRemote = '', upRef = ''] = tracking.ok ? tracking.stdout.trim().split(FS) : []
+    // Tracking a local branch is no place to push to.
+    if (upRemote === '.') upRemote = upRef = ''
     const upBranch = upRef.replace(/^refs\/heads\//, '')
     const remote = remoteChoice || upRemote || (remotes.includes('origin') ? 'origin' : remotes[0])
     if (!remotes.includes(remote)) return { ok: false, reason: `Unknown remote ${remote}.` }
@@ -67,15 +69,15 @@ export async function checkPush(git: Git, remoteChoice?: string, branchChoice?: 
 }
 
 /** Pushes exactly the commit that was reviewed, refusing if HEAD moved since. */
-export async function push(git: Git, action: Extract<ActionRequest, { kind: 'push' }>): Promise<string> {
+export async function push(git: Git, action: Extract<ActionRequest, { kind: 'push' }>, signal?: AbortSignal): Promise<string> {
   const head = await readHead(git)
   if (head.branch !== action.branch || head.hash !== action.hash) throw new Error('The branch changed since the push was prepared. Try again.')
   if (!(await listRemotes(git)).includes(action.remote)) throw new Error(`Unknown remote ${action.remote}.`)
   const remoteBranch = await assertBranchName(git, action.remoteBranch)
-  const lease = action.force
-    ? [`--force-with-lease=refs/heads/${remoteBranch}${action.expect && /^[0-9a-f]{40}$/.test(action.expect) ? `:${action.expect}` : ''}`]
-    : []
-  const result = await git.run(['push', ...lease, action.remote, `${action.hash}:refs/heads/${remoteBranch}`], { timeoutMs: 120_000 })
+  // Only the remote commits the user agreed to discard, never whatever a later fetch brought.
+  if (action.force && !/^[0-9a-f]{40}$/.test(action.expect ?? '')) throw new Error('A force push needs the remote commit it replaces.')
+  const lease = action.force ? [`--force-with-lease=refs/heads/${remoteBranch}:${action.expect}`] : []
+  const result = await git.run(['push', ...lease, action.remote, `${action.hash}:refs/heads/${remoteBranch}`], { signal })
   if (!result.ok) {
     const reason = lastLines(result.stderr || result.stdout, 6)
     throw new Error(`Push failed.${reason ? `\n${reason}` : ''}`)
@@ -90,11 +92,28 @@ export async function push(git: Git, action: Extract<ActionRequest, { kind: 'pus
   return action.force ? `Force-pushed ${action.branch} to ${where}.` : `Pushed ${action.branch} to ${where}.`
 }
 
-export async function fetchAll(git: Git): Promise<string> {
-  const result = await git.run(['fetch', '--all', '--prune'], { timeoutMs: 120_000 })
+export async function fetchAll(git: Git, signal?: AbortSignal): Promise<string> {
+  const result = await git.run(['fetch', '--all', '--prune'], { signal })
   if (!result.ok) {
     const reason = lastLines(result.stderr || result.stdout, 6)
     throw new Error(`Fetch failed.${reason ? `\n${reason}` : ''}`)
   }
   return 'Fetched all remotes.'
+}
+
+/** Fetches what the current branch tracks; returns the full name of that remote-tracking (or local) branch. */
+export async function fetchUpstream(git: Git, signal?: AbortSignal): Promise<string> {
+  const { branch } = await readHead(git)
+  if (!branch) throw new Error('HEAD is detached: check out a branch to pull.')
+  const line = await git.out(['for-each-ref', '--format=%(upstream)%1f%(upstream:remotename)', `refs/heads/${branch}`])
+  const [upstream = '', remote = ''] = line.replace(/\r?\n$/, '').split(FS)
+  if (!upstream) throw new Error(`${branch} tracks no remote branch, so there is nothing to pull.`)
+  if (remote && remote !== '.') {
+    const result = await git.run(['fetch', remote], { signal })
+    if (!result.ok) throw new Error(`Fetching ${remote} failed.\n${lastLines(result.stderr || result.stdout, 6)}`)
+  }
+  if (!(await git.run(['show-ref', '--verify', '--quiet', upstream])).ok) {
+    throw new Error(`${upstream.replace(/^refs\/(heads|remotes)\//, '')} no longer exists on the remote.`)
+  }
+  return upstream
 }

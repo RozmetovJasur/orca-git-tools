@@ -1,5 +1,6 @@
 import type { DiffHunk, FileDiff } from '../shared/protocol.ts'
 import type { Git } from './git.ts'
+import { MAX_RESPONSE } from './log.ts'
 
 /** Lines kept per file; beyond this the diff is marked truncated. */
 export const MAX_DIFF_LINES = 20_000
@@ -11,6 +12,7 @@ export function parseUnifiedDiff(stdout: string, maxLines = MAX_DIFF_LINES): Pic
   let binary = false
   let truncated = false
   let count = 0
+  let size = 0
   let hunk: DiffHunk | null = null
   let oldLine = 0
   let newLine = 0
@@ -28,10 +30,16 @@ export function parseUnifiedDiff(stdout: string, maxLines = MAX_DIFF_LINES): Pic
       continue
     }
     if (!hunk) continue
-    if (line.startsWith('diff --git ')) break
+    // The same file again: git shows a file that became a link, or a rewritten rename, as two changes.
+    if (line.startsWith('diff --git ')) {
+      hunk = null
+      continue
+    }
     const kind = line[0]
     if (kind !== ' ' && kind !== '+' && kind !== '-') continue
-    if (++count > maxLines) {
+    // Orca passes at most 1 MiB to a page, with the line numbers and quotes around each line.
+    size += Buffer.byteLength(JSON.stringify(line)) + 50
+    if (++count > maxLines || size > MAX_RESPONSE) {
       truncated = true
       break
     }
@@ -43,7 +51,10 @@ export function parseUnifiedDiff(stdout: string, maxLines = MAX_DIFF_LINES): Pic
   return { binary, truncated, hunks }
 }
 
-const literal = (path: string) => `:(literal)${path}`
+export const literal = (path: string) => `:(literal)${path}`
+
+/** Plain text diffs of git's own, whatever tools the repository or the user set up for them. */
+export const DIFF_OPTIONS = (wholeFile: boolean) => ['--no-ext-diff', '--no-textconv', '-M', '-p', '--submodule=short', '--ignore-submodules=dirty', '--src-prefix=a/', '--dst-prefix=b/', `-U${wholeFile ? 1_000_000 : 3}`]
 
 const HASH = /^[0-9a-f]{40}$/
 
@@ -65,9 +76,9 @@ export async function readFileDiff(
   const parents = range ? [range.base] : (await git.out(['rev-list', '--parents', '-n1', hash, '--'])).trim().split(' ').slice(1)
   const to = range ? range.tip : hash
   const paths = [...(oldPath && oldPath !== path ? [literal(oldPath)] : []), literal(path)]
-  const options = ['--no-ext-diff', '--no-textconv', '-M', `-U${wholeFile ? 1_000_000 : 3}`]
+  const options = DIFF_OPTIONS(wholeFile)
   const args = parents.length
     ? ['diff', ...options, parents[0], to, '--', ...paths]
-    : ['diff-tree', '-p', '--root', '--no-commit-id', ...options, hash, '--', ...paths]
+    : ['diff-tree', '--root', '--no-commit-id', ...options, hash, '--', ...paths]
   return { path, ...(oldPath ? { oldPath } : {}), ...parseUnifiedDiff(await git.out(args)) }
 }

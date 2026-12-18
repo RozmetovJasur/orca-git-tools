@@ -70,14 +70,33 @@ export function logArgs(filter: LogFilter): string[] {
   if (filter.until) args.push(`--until=${gitDate(filter.until)}`)
   const branches = (filter.branches ?? []).filter(Boolean)
   if (branches.length) args.push(...branches.map(assertRevision))
+  // One file is followed back from where the user is: git follows a single line of history.
+  else if (filter.follow) args.push('HEAD')
   else args.push('--branches', '--remotes', '--tags', 'HEAD')
+  if (filter.follow) return [...args, '--follow', '--', `:(literal)${filter.follow}`]
   args.push('--')
   for (const path of filter.paths ?? []) if (path.trim()) args.push(path.trim())
   return args
 }
 
+/** The most Orca passes to a page at once is 1 MiB. */
+export const MAX_RESPONSE = 900_000
+
+/** How many of `items` fit into one response (at least one). */
+export function fitting(items: unknown[], limit = MAX_RESPONSE): number {
+  let size = 0
+  for (let i = 0; i < items.length; i++) {
+    size += Buffer.byteLength(JSON.stringify(items[i])) + 1
+    if (size > limit) return Math.max(1, i)
+  }
+  return items.length
+}
+
 export async function readLogPage(git: Git, filter: LogFilter, skip: number, limit: number): Promise<LogPage> {
-  const result = await git.run(['log', `--format=${LOG_FORMAT}`, `--skip=${skip}`, `-n${limit + 1}`, ...logArgs(filter)])
+  const read = (args: string[]) => git.run(['log', `--format=${LOG_FORMAT}`, `--skip=${skip}`, `-n${limit + 1}`, ...args])
+  let result = await read(logArgs(filter))
+  // A new branch without commits: HEAD names nothing, but the other branches have their log.
+  if (!result.ok && !filter.branches?.length && !filter.follow && !(await readHead(git)).hash) result = await read(logArgs(filter).filter((arg, i, all) => !(arg === 'HEAD' && all[i + 1] === '--')))
   // An empty repository (no HEAD yet) is an empty log, not an error.
   if (!result.ok) {
     if (!(await readHead(git)).hash) return { commits: [], hasMore: false }
@@ -90,18 +109,21 @@ export async function readLogPage(git: Git, filter: LogFilter, skip: number, lim
   if (skip === 0 && text && isHashLike(text)) {
     const found = await git.run(['log', '-1', '--decorate=full', `--format=${LOG_FORMAT}`, `${text}^{commit}`, '--'])
     const exact = found.ok ? parseLog(found.stdout)[0] : undefined
-    if (exact && !commits.some((c) => c.hash === exact.hash)) commits.unshift(exact)
+    if (exact && !commits.some((c) => c.hash === exact.hash)) commits.unshift({ ...exact, extra: true })
   }
-  return { commits, hasMore }
+  // A page Orca would refuse as too large is shortened; the rest comes with the next one.
+  const fits = fitting(commits)
+  return { commits: commits.slice(0, fits), hasMore: hasMore || fits < commits.length }
 }
 
 export async function readHead(git: Git): Promise<{ branch: string | null; hash: string | null }> {
   const [branch, hash] = await Promise.all([
-    git.run(['symbolic-ref', '-q', '--short', 'HEAD']),
+    git.run(['symbolic-ref', '-q', 'HEAD']),
     git.run(['rev-parse', '-q', '--verify', 'HEAD'])
   ])
   return {
-    branch: branch.ok ? branch.stdout.trim() || null : null,
+    // Not git's short form: that one is `heads/main` when a tag is called main too.
+    branch: branch.ok ? branch.stdout.trim().replace(/^refs\/heads\//, '') || null : null,
     hash: hash.ok ? hash.stdout.trim() || null : null
   }
 }
@@ -149,12 +171,25 @@ export async function readRefs(git: Git): Promise<RefsResult> {
   ])
   const names = new Set<string>()
   if (users.ok) for (const name of users.stdout.split(/\r?\n/)) if (name.trim()) names.add(name.trim())
+  // Branches of the user come first when there are more names than fit into one response.
+  const { locals, remotes, tags } = parseRefs(refs)
+  let room = MAX_RESPONSE - 100_000
+  let moreRefs = 0
+  const within = (list: BranchRef[]) => {
+    const n = room > 0 && list.length ? fitting(list, room) : 0
+    room -= Buffer.byteLength(JSON.stringify(list.slice(0, n)))
+    moreRefs += list.length - n
+    return list.slice(0, n)
+  }
   return {
     head,
     status,
     operation,
-    ...parseRefs(refs),
-    users: [...names].sort((a, b) => a.localeCompare(b)),
+    locals: within(locals),
+    remotes: within(remotes),
+    tags: within(tags),
+    ...(moreRefs ? { moreRefs } : {}),
+    users: [...names].slice(0, 1000).sort((a, b) => a.localeCompare(b)),
     me: me.ok ? me.stdout.trim() || null : null
   }
 }
@@ -231,6 +266,7 @@ export async function readDetails(git: Git, hash: string): Promise<CommitDetails
   const [full, parents, author, email, at, committer, committerEmail, ct, ...message] = show.split(FS)
   const parentList = parents ? parents.split(' ').filter(Boolean) : []
   const files = await changesOf(git, full, parentList)
+  const shown = fitting(files, MAX_RESPONSE / 2)
   const containing = await git.run(['for-each-ref', '--contains', full, '--count=50', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'])
   return {
     hash: full,
@@ -242,7 +278,8 @@ export async function readDetails(git: Git, hash: string): Promise<CommitDetails
     committerEmail,
     commitTime: Number(ct) || 0,
     message: message.join(FS).replace(/\s+$/, ''),
-    files,
+    files: files.slice(0, shown),
+    ...(shown < files.length ? { moreFiles: files.length - shown } : {}),
     branches: containing.ok
       ? containing.stdout.split(/\r?\n/).filter((name) => name && !name.endsWith('/HEAD'))
       : []

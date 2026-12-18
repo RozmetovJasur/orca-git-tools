@@ -374,9 +374,104 @@ export async function askDirtyCheckout(target: string, files: string[]): Promise
   })
 }
 
-/** A non-dismissable spinner while the worker runs a long action. */
-export function busy(text: string): () => void {
-  const el = h('div', { class: 'busy' }, h('div', { class: 'pill' }, h('div', { class: 'spin' }), text))
+/** A non-dismissable spinner while the worker runs a long action; `cancel` adds a Cancel button. */
+export function busy(text: string, cancel?: () => void): () => void {
+  const stop = cancel
+    ? h('button', { class: 'btn', onclick: (event: MouseEvent) => {
+        const button = event.currentTarget as HTMLButtonElement
+        button.disabled = true
+        button.textContent = 'Cancelling…'
+        cancel()
+      } }, 'Cancel')
+    : null
+  const el = h('div', { class: 'busy' }, h('div', { class: 'pill' }, h('div', { class: 'spin' }), h('span', { class: 'busy-text' }, text), stop))
   document.body.append(el)
   return () => el.remove()
+}
+
+export interface RepoChoice {
+  root: string
+  label: string
+  /** CSS colour of the repository. */
+  color: string
+  detail?: string
+}
+
+/**
+ * Asks which repository an action is for. `all` adds "All N repositories"; a single candidate is not asked.
+ * Resolves to the chosen roots, or null when cancelled.
+ */
+export async function askRepos(options: { title: string; text: string; repos: RepoChoice[]; all: boolean; ok: string; danger?: boolean }): Promise<string[] | null> {
+  const { repos } = options
+  if (repos.length === 1 && !options.all) return [repos[0].root]
+  const singles = repos.map((r) => [r.root])
+  let chosen = singles[0]
+  const swatch = (color: string) => h('span', { class: 'swatch', style: `background:${color}` })
+  const radio = (label: Node | string, value: string[], help?: string) =>
+    h(
+      'label',
+      { class: 'radio' },
+      h('input', { type: 'radio', name: 'repo', checked: value === chosen, onchange: () => (chosen = value) }),
+      h('strong', null, label),
+      help ? h('span', { class: 'help' }, help) : null
+    )
+  const all = repos.map((r) => r.root)
+  const result = await dialog<string>({
+    title: options.title,
+    body: [
+      options.text,
+      ...repos.map((r, i) => radio(h('span', { class: 'repo-name' }, swatch(r.color), r.label), singles[i], r.detail)),
+      options.all && repos.length > 1 ? radio(`All ${repos.length} repositories`, all, 'One result per repository is reported afterwards.') : null
+    ],
+    buttons: [cancel(), { label: options.ok, value: 'ok', kind: options.danger ? 'danger' : 'primary' }]
+  })
+  return result ? chosen : null
+}
+
+export interface PullCandidate extends RepoChoice {
+  branch: string
+  upstream: string
+  behind: number
+}
+
+/** The Pull dialog: Merge or Rebase for the repositories that track a remote branch. */
+export async function askPull(candidates: PullCandidate[], mode: 'merge' | 'rebase'): Promise<{ mode: 'merge' | 'rebase'; roots: string[] } | null> {
+  let chosen = mode
+  const picked = new Set(candidates.map((c) => c.root))
+  const how = (value: 'merge' | 'rebase', label: string, help: string) =>
+    h(
+      'label',
+      { class: 'radio' },
+      h('input', { type: 'radio', name: 'pull', checked: value === chosen, onchange: () => (chosen = value) }),
+      h('strong', null, label),
+      h('span', { class: 'help' }, help)
+    )
+  const list = h(
+    'div',
+    { class: 'push-list' },
+    ...candidates.map((c) =>
+      h(
+        'label',
+        { class: 'checkbox pull-repo', title: `${c.branch} tracks ${c.upstream}` },
+        h('input', { type: 'checkbox', checked: true, onchange: (event: Event) => ((event.target as HTMLInputElement).checked ? picked.add(c.root) : picked.delete(c.root)) }),
+        h('span', { class: 'swatch', style: `background:${c.color}` }),
+        h('strong', null, c.label),
+        h('span', { class: 'muted' }, `${c.branch} ← ${c.upstream}`),
+        h('span', { class: 'spacer' }),
+        c.behind ? h('span', { class: 'behind' }, `↙${c.behind}`) : h('span', { class: 'muted' }, 'up to date')
+      )
+    )
+  )
+  const result = await dialog<string>({
+    title: 'Pull',
+    body: [
+      'Fetches the remote branch of each repository, then brings it in. A conflict aborts that repository and leaves it as it was.',
+      how('merge', 'Merge', 'Merge the remote branch into the current one.'),
+      how('rebase', 'Rebase', 'Replay the local commits on top of the remote branch.'),
+      list
+    ],
+    buttons: [cancel(), { label: 'Pull', value: 'ok', kind: 'primary' }],
+    validate: () => (picked.size ? null : 'Select at least one repository.')
+  })
+  return result ? { mode: chosen, roots: candidates.filter((c) => picked.has(c.root)).map((c) => c.root) } : null
 }

@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PlanItem, RangeCommit, RewriteKind } from '../shared/protocol.ts'
-import { lastLines, type Git } from './git.ts'
+import { lastLines, type Git, type GitResult } from './git.ts'
 
 export interface HistoryEntry extends RangeCommit {
   parents: string[]
@@ -109,7 +109,7 @@ export function buildTodo(
     if (final === undefined) final = group.reword
     if (final !== undefined) {
       if (!final.trim()) throw new Error('A commit message cannot be empty.')
-      lines.push(`exec git commit --amend --allow-empty --no-verify --cleanup=strip -F ${shQuote(writeMessage(final))}`)
+      lines.push(`exec git commit --amend --allow-empty --no-verify --cleanup=whitespace -F ${shQuote(writeMessage(final))}`)
     }
     group = null
   }
@@ -148,10 +148,6 @@ export function buildTodo(
   return lines.join('\n') + '\n'
 }
 
-export async function gitPath(git: Git, name: string): Promise<string> {
-  return (await git.out(['rev-parse', '--path-format=absolute', '--git-path', name])).trim()
-}
-
 export async function operationInProgress(git: Git): Promise<'rebase' | 'merge' | 'cherry-pick' | 'revert' | null> {
   const checks: [string, 'rebase' | 'merge' | 'cherry-pick' | 'revert'][] = [
     ['rebase-merge', 'rebase'],
@@ -160,7 +156,12 @@ export async function operationInProgress(git: Git): Promise<'rebase' | 'merge' 
     ['CHERRY_PICK_HEAD', 'cherry-pick'],
     ['REVERT_HEAD', 'revert']
   ]
-  for (const [name, kind] of checks) if (existsSync(await gitPath(git, name))) return kind
+  // All of these belong to the checked-out tree, so they are in its own git folder.
+  const dir = (await git.out(['rev-parse', '--absolute-git-dir'])).replace(/\r?\n$/, '')
+  for (const [name, kind] of checks) if (existsSync(join(dir, name))) return kind
+  // Between two commits of a longer cherry-pick or revert only its list of steps is there.
+  const steps = join(dir, 'sequencer', 'todo')
+  if (existsSync(steps)) return /^revert /m.test(readFileSync(steps, 'utf8')) ? 'revert' : 'cherry-pick'
   return null
 }
 
@@ -170,8 +171,15 @@ export async function pushedTo(git: Git, hash: string): Promise<string[]> {
   return result.ok ? result.stdout.split(/\r?\n/).filter((name) => name && !name.endsWith('/HEAD')) : []
 }
 
+/** git ends a rebase successfully even when the changes it had put aside conflict with the result. */
+export const autostashWarning = (result: GitResult): string | undefined =>
+  /autostash resulted in conflicts/i.test(result.stdout + result.stderr)
+    ? 'Your uncommitted changes conflict with the result, so they were not put back. They are safe in the newest stash.'
+    : undefined
+
 /** Runs `git rebase -i` with `todo` as the whole todo list; aborts and throws on any failure. */
-export async function runRebase(git: Git, base: string | null, plan: PlanItem[], messages: Map<string, string>): Promise<void> {
+/** Returns a warning when the uncommitted changes git put aside could not be put back. */
+export async function runRebase(git: Git, base: string | null, plan: PlanItem[], messages: Map<string, string>): Promise<string | undefined> {
   const dir = mkdtempSync(join(tmpdir(), 'orca-git-log-'))
   try {
     let count = 0
@@ -188,12 +196,13 @@ export async function runRebase(git: Git, base: string | null, plan: PlanItem[],
         '-c', 'rebase.updateRefs=false',
         '-c', 'rebase.missingCommitsCheck=ignore',
         '-c', 'advice.waitingForEditor=false',
-        'rebase', '-i', '--autostash', '--no-autosquash', '--empty=drop',
+        'rebase', '-i', '--autostash', '--no-autosquash',
+        // A commit that becomes empty stays: without it, the new message meant for it would go to the one before.
+        '--empty=keep',
         base ?? '--root'
       ],
       {
         env: { GIT_SEQUENCE_EDITOR: `cp ${shQuote(todoFile)}`, GIT_EDITOR: ':' },
-        timeoutMs: 120_000
       }
     )
     if (!result.ok || (await operationInProgress(git)) === 'rebase') {
@@ -201,6 +210,7 @@ export async function runRebase(git: Git, base: string | null, plan: PlanItem[],
       if ((await operationInProgress(git)) === 'rebase') await git.run(['rebase', '--abort'])
       throw new Error(`Rebase failed and was aborted.${reason ? `\n${reason}` : ''}`)
     }
+    return autostashWarning(result)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

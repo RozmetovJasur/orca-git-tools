@@ -1,5 +1,5 @@
 import { watch, type FSWatcher } from 'node:fs'
-import { relative, resolve, sep } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import type { Git } from './git.ts'
 
 // Only these paths (relative to a git dir) change what the log shows.
@@ -27,17 +27,21 @@ export async function watchRepo(git: Git, root: string, onChange: () => void, de
     timer = setTimeout(onChange, delayMs)
   }
   const watchers: FSWatcher[] = []
-  const dirs = [commonDir]
-  if (gitDir && gitDir !== commonDir && relative(commonDir, gitDir).startsWith('..')) dirs.push(gitDir)
-  for (const dir of dirs) {
+  // Not the whole git folder: its objects alone are hundreds of folders to watch.
+  const targets: { dir: string; recursive: boolean }[] = [
+    ...[...new Set([gitDir, commonDir])].map((dir) => ({ dir, recursive: false })),
+    { dir: join(commonDir, 'refs'), recursive: true }
+  ]
+  for (const { dir, recursive } of targets) {
     try {
-      const watcher = watch(dir, { recursive: true }, (_event, file) => {
-        if (isRelevant(file ? file.toString() : null)) fire()
+      const watcher = watch(dir, { recursive }, (_event, file) => {
+        const name = file ? file.toString() : null
+        if (recursive ? !name?.endsWith('.lock') : isRelevant(name)) fire()
       })
       watcher.on('error', () => watcher.close())
       watchers.push(watcher)
     } catch {
-      // Recursive watching is unavailable (older Linux Node): the panel still refreshes on focus.
+      // Watching is unavailable here: the pages still refresh on focus.
     }
   }
   return {

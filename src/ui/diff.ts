@@ -1,9 +1,10 @@
 import type { DiffHunk, DiffLine, FileChange, FileDiff } from '../shared/protocol.ts'
-import { api, errorMessage } from './api.ts'
+import { api, errorMessage, orca } from './api.ts'
 import { h, icon } from './dom.ts'
 import { changedRange, changeStarts, splitRows } from './diffmodel.ts'
 import { shortHash, STATUS_NAMES } from './format.ts'
 import { closePopups } from './menu.ts'
+import { ensureDiffStyles } from './diffstyle.ts'
 
 export type DiffMode = 'split' | 'unified'
 
@@ -14,6 +15,8 @@ export interface DiffOptions {
   index: number
   mode?: DiffMode
   wholeFile?: boolean
+  /** The uncommitted changes of the files (HEAD against the disk); `hash` is HEAD, or 40 zeros without commits. */
+  working?: boolean
   /** Called when the user switches layout or context, to remember it. */
   onPrefs?(mode: DiffMode, wholeFile: boolean): void
   /** Fills the page of its own editor tab: no close button, Escape does nothing. */
@@ -84,25 +87,33 @@ function renderLines(diff: FileDiff, mode: DiffMode): { rows: HTMLElement[]; cha
   return { rows, changes: changeStarts(changed, Boolean).map((i) => rows[i]) }
 }
 
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+const isZero = (hash: string) => /^0+$/.test(hash)
+const revisionLabel = (hash: string) => (hash === EMPTY_TREE ? 'Empty' : shortHash(hash))
+
 /** Opens the full-window viewer on `files[index]`; Escape closes it, Alt+↑/↓ moves between files. */
 export function openDiff(options: DiffOptions): void {
   closeOpen?.()
   closePopups()
+  ensureDiffStyles()
   const { root, hash, files } = options
+  const working = Boolean(options.working)
   let index = Math.max(0, Math.min(options.index, files.length - 1))
   let mode: DiffMode = options.mode ?? (innerWidth < 700 ? 'unified' : 'split')
   let wholeFile = Boolean(options.wholeFile)
   let diff: FileDiff | null = null
+  let shown = ''
   let changes: HTMLElement[] = []
   let token = 0
 
   const title = h('div', { class: 'diff-title' })
-  const counter = h('span', { class: 'muted' })
+  const counter = h('span', { class: 'muted diff-counter' })
+  const differences = h('span', { class: 'muted diff-differences' })
   const body = h('div', { class: 'diff-body', tabindex: '-1' })
   const button = (iconName: Parameters<typeof icon>[0], tip: string, run: () => void) =>
     h('button', { class: 'tool', title: tip, 'aria-label': tip, onclick: run }, icon(iconName))
-  const prevFile = button('up', 'Previous file (Alt+↑)', () => go(index - 1))
-  const nextFile = button('down', 'Next file (Alt+↓)', () => go(index + 1))
+  const prevFile = h('button', { class: 'tool', title: 'Previous file (Alt+↑)', 'aria-label': 'Previous file', onclick: () => go(index - 1) }, '‹ File')
+  const nextFile = h('button', { class: 'tool', title: 'Next file (Alt+↓)', 'aria-label': 'Next file', onclick: () => go(index + 1) }, 'File ›')
   const modeButton = h('button', { class: 'tool', onclick: () => setMode(mode === 'split' ? 'unified' : 'split') })
   const wholeButton = h('button', { class: 'tool', title: 'Show the whole file instead of the changed regions', onclick: () => setWhole(!wholeFile) }, 'Whole file')
   const view = h(
@@ -113,8 +124,9 @@ export function openDiff(options: DiffOptions): void {
       { class: 'diff-header' },
       title,
       h('div', { class: 'spacer' }),
-      h('button', { class: 'tool', title: 'Previous change (Shift+F7)', onclick: () => jump(-1) }, '↑ Change'),
-      h('button', { class: 'tool', title: 'Next change (F7)', onclick: () => jump(1) }, '↓ Change'),
+      differences,
+      h('button', { class: 'tool', title: 'Previous change (Shift+F7)', 'aria-label': 'Previous change', onclick: () => jump(-1) }, '↑ Change'),
+      h('button', { class: 'tool', title: 'Next change (F7)', 'aria-label': 'Next change', onclick: () => jump(1) }, '↓ Change'),
       h('span', { class: 'sep' }),
       prevFile,
       counter,
@@ -127,16 +139,24 @@ export function openDiff(options: DiffOptions): void {
     body
   )
 
+  /** The two revisions being compared: [left, right]. */
+  function sides(): [string, string] {
+    const file = files[index]
+    if (working) return [isZero(hash) ? 'HEAD (no commits)' : `HEAD ${shortHash(hash)}`, 'On disk']
+    if (file.base) return [revisionLabel(file.base), file.tip ? revisionLabel(file.tip) : shortHash(hash)]
+    return [`${shortHash(hash)}^`, shortHash(hash)]
+  }
+
   function syncHeader(): void {
     const file = files[index]
     const letter = file.status[0] ?? 'M'
     title.replaceChildren(
       h('span', { class: `status-letter st-${letter}`, title: STATUS_NAMES[letter] ?? file.status }, letter),
       h('span', { class: 'path', title: file.path }, file.oldPath && file.oldPath !== file.path ? `${file.oldPath} → ${file.path}` : file.path),
-      h('span', { class: 'mono muted' }, shortHash(hash))
+      h('span', { class: 'mono muted' }, working ? 'Uncommitted changes' : shortHash(hash))
     )
-    counter.textContent = `${index + 1}/${files.length}`
-    if (options.embedded) document.title = `${file.path.slice(file.path.lastIndexOf('/') + 1)} @${shortHash(hash)}`
+    counter.textContent = `${index + 1}/${files.length} files`
+    if (options.embedded) document.title = `${file.path.slice(file.path.lastIndexOf('/') + 1)} ${working ? '(uncommitted)' : `@${shortHash(hash)}`}`
     prevFile.disabled = index === 0
     nextFile.disabled = index === files.length - 1
     modeButton.textContent = mode === 'split' ? 'Side-by-side' : 'Unified'
@@ -148,6 +168,7 @@ export function openDiff(options: DiffOptions): void {
   function render(): void {
     if (!diff) return
     const note = (text: string) => h('div', { class: 'diff-note muted' }, text)
+    differences.textContent = ''
     if (diff.binary) {
       body.replaceChildren(note('Binary file: no text changes to show.'))
       changes = []
@@ -161,7 +182,13 @@ export function openDiff(options: DiffOptions): void {
     const digits = String(Math.max(...diff.hunks.map((x) => Math.max(x.oldStart, x.newStart) + x.lines.length))).length
     const rendered = renderLines(diff, mode)
     changes = rendered.changes
-    const lines = h('div', { class: `diff-lines ${mode}`, style: `--num-w: ${digits + 2}ch` }, ...rendered.rows)
+    differences.textContent = `${changes.length} difference${changes.length === 1 ? '' : 's'}`
+    const [left, right] = sides()
+    const heads =
+      mode === 'split'
+        ? h('div', { class: 'd-row d-sides' }, h('div', { class: 'd-num' }), h('div', { class: 'd-side', title: left }, left), h('div', { class: 'd-num' }), h('div', { class: 'd-side', title: right }, right))
+        : h('div', { class: 'd-row d-sides unified-sides' }, h('div', { class: 'd-side', title: `${left} → ${right}` }, `${left} → ${right}`))
+    const lines = h('div', { class: `diff-lines ${mode}`, style: `--num-w: ${digits + 2}ch` }, heads, ...rendered.rows)
     body.replaceChildren(...(diff.truncated ? [note('This diff is too large: only the beginning is shown.')] : []), lines)
   }
 
@@ -169,16 +196,39 @@ export function openDiff(options: DiffOptions): void {
     const mine = ++token
     syncHeader()
     diff = null
+    shown = ''
     body.replaceChildren(h('div', { class: 'diff-note muted' }, 'Loading…'))
     try {
-      const result = await api.diff(root, hash, files[index], wholeFile)
+      const result = await api.diff(root, hash, files[index], wholeFile, working)
       if (mine !== token) return
       diff = result
+      shown = JSON.stringify(result)
       render()
       body.scrollTop = 0
       if (wholeFile && changes.length) jump(1, -Infinity)
     } catch (error) {
       if (mine === token) body.replaceChildren(h('div', { class: 'diff-note error' }, errorMessage(error)))
+    }
+  }
+
+  /** Reads the file again without a loading state; draws only when the content changed, keeping the scroll position. */
+  async function reload(): Promise<void> {
+    if (!working || !diff) return
+    const mine = ++token
+    try {
+      const result = await api.diff(root, hash, files[index], wholeFile, working)
+      if (mine !== token) return
+      const text = JSON.stringify(result)
+      if (text === shown) return
+      shown = text
+      diff = result
+      const top = body.scrollTop
+      const left = body.scrollLeft
+      render()
+      body.scrollTop = top
+      body.scrollLeft = left
+    } catch {
+      // Keep what is shown; the next focus or change tries again.
     }
   }
 
@@ -192,7 +242,9 @@ export function openDiff(options: DiffOptions): void {
     mode = next
     options.onPrefs?.(mode, wholeFile)
     syncHeader()
+    const top = body.scrollTop
     render()
+    body.scrollTop = top
   }
 
   function setWhole(next: boolean): void {
@@ -221,9 +273,23 @@ export function openDiff(options: DiffOptions): void {
     event.stopPropagation()
   }
 
+  let changeTimer: ReturnType<typeof setTimeout> | undefined
+  const onFocus = () => void reload()
+  const subscription = working
+    ? orca.plugin.on('repo.changed', ({ root: changed }: { root: string }) => {
+        if (changed !== root) return
+        clearTimeout(changeTimer)
+        changeTimer = setTimeout(() => void reload(), 200)
+      })
+    : null
+  if (working) addEventListener('focus', onFocus)
+
   const previousFocus = document.activeElement as HTMLElement | null
   function close(): void {
     token++
+    clearTimeout(changeTimer)
+    subscription?.dispose()
+    removeEventListener('focus', onFocus)
     document.removeEventListener('keydown', onKey, true)
     view.remove()
     closeOpen = null
